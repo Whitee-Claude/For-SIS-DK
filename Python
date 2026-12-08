@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""School sharp-object detector.
+
+Watches a camera. When a knife-type object is CONFIRMED, it saves a 30-second clip
+(10 s before + 20 s after) WITH audio, plus a snapshot and a line in events.csv.
+Everything runs locally - nothing is uploaded anywhere.
+"""
+import argparse, collections, csv, datetime as dt, os, shutil, subprocess, threading, time, wave
+import cv2
+import numpy as np
+
+try:
+    import sounddevice as sd
+except Exception:  # audio is optional; the program still works without it
+    sd = None
+
+# ------------------------- SETTINGS (edit these) -------------------------
+PRE_SECONDS = 10      # footage saved from BEFORE the detection
+POST_SECONDS = 20     # footage saved AFTER the detection (10 + 20 = 30 s total)
+CONF = 0.50           # minimum confidence of one detection (higher = fewer false alarms)
+CONFIRM_HITS = 3      # the object must be seen in at least this many...
+CONFIRM_WINDOW = 5    # ...of the last this-many analysed frames before it counts
+COOLDOWN = 60         # seconds before another clip can be saved
+IMGSZ = 960           # analysis size (bigger finds smaller objects, but is slower)
+SAMPLE_RATE = 44100   # audio sample rate
+OUT_DIR = "recordings"
+# --------------------------------------------------------------------------
+
+
+class Camera(threading.Thread):
+    """Reads the camera nonstop; keeps the newest frame and a rolling JPEG buffer."""
+
+    def __init__(self, source, keep):
+        super().__init__(daemon=True)
+        self.source, self.keep = source, keep
+        self.buf, self.lock = collections.deque(), threading.Lock()
+        self.latest, self.running = None, True
+
+    def run(self):
+        cap = None
+        while self.running:
+            if cap is None or not cap.isOpened():
+                cap = cv2.VideoCapture(self.source)
+                if not cap.isOpened():
+                    print("Camera not available - retrying in 3 s...")
+                    time.sleep(3)
+                    continue
+            ok, frame = cap.read()
+            if not ok:  # camera dropped: reconnect
+                cap.release()
+                cap = None
+                time.sleep(1)
+                continue
+            now = time.time()
+            jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes()
+            with self.lock:
+                self.latest = (now, frame)
+                self.buf.append((now, jpg))
+                while self.buf and self.buf[0][0] < now - self.keep:
+                    self.buf.popleft()
+        if cap:
+            cap.release()
+
+
+class Mic:
+    """Records the microphone nonstop into a rolling buffer."""
+
+    def __init__(self, keep, device=None):
+        self.buf, self.lock, self.keep, self.stream = collections.deque(), threading.Lock(), keep, None
+        if sd is None:
+            print("sounddevice not installed - clips will have NO audio.")
+            return
+        try:
+            self.stream = sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16",
+                                         device=device, callback=self._cb)
+            self.stream.start()
+        except Exception as e:
+            self.stream = None
+            print(f"Microphone unavailable ({e}) - clips will have NO audio.")
+
+    def _cb(self, data, frames, time_info, status):
+        now = time.time()
+        with self.lock:
+            self.buf.append((now - frames / SAMPLE_RATE, data.copy()))  # (start time, samples)
+            while self.buf and self.buf[0][0] < now - self.keep:
+                self.buf.popleft()
+
+    def window(self, t0, t1):
+        """Audio samples covering t0..t1 (zero-padded if the buffer is short)."""
+        with self.lock:
+            chunks = list(self.buf)
+        if not chunks:
+            return None
+        pcm = np.concatenate([c for _, c in chunks]).reshape(-1)
+        start = int((t0 - chunks[0][0]) * SAMPLE_RATE)
+        if start < 0:
+            pcm, start = np.concatenate([np.zeros(-start, np.int16), pcm]), 0
+        n = int((t1 - t0) * SAMPLE_RATE)
+        out = pcm[start:start + n]
+        return np.pad(out, (0, n - len(out)))
+
+
+def save_clip(cam, mic, t_event, label, conf, snapshot):
+    """Cut PRE_SECONDS before / POST_SECONDS after t_event out of the buffers and save it."""
+    t0, t1 = t_event - PRE_SECONDS, t_event + POST_SECONDS
+    with cam.lock:
+        frames = [f for f in cam.buf if t0 <= f[0] <= t1]
+    if len(frames) < 2:
+        print("Could not save clip: not enough frames in the buffer.")
+        return
+    stamp = dt.datetime.fromtimestamp(t_event).strftime("%Y-%m-%d_%H-%M-%S")
+    base = os.path.join(OUT_DIR, f"{stamp}_{label.replace(' ', '-')}")
+    video, wav = base + "_video.mp4", base + "_audio.wav"
+    final = video
+
+    # 1) video - real frame rate is measured from timestamps so playback speed is correct
+    h, w = cv2.imdecode(np.frombuffer(frames[0][1], np.uint8), cv2.IMREAD_COLOR).shape[:2]
+    fps = (len(frames) - 1) / max(frames[-1][0] - frames[0][0], 0.1)
+    out = cv2.VideoWriter(video, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    for _, jpg in frames:
+        out.write(cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR))
+    out.release()
+
+    # 2) audio - same time window as the video, then merged into one MP4
+    pcm = mic.window(frames[0][0], frames[-1][0]) if mic is not None else None
+    if pcm is not None:
+        with wave.open(wav, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(SAMPLE_RATE)
+            wf.writeframes(pcm.tobytes())
+        if shutil.which("ffmpeg"):
+            merged = base + ".mp4"
+            cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", video, "-i", wav,
+                   "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+                   "-c:a", "aac", "-shortest", merged]
+            if subprocess.run(cmd).returncode == 0:
+                os.remove(video)
+                os.remove(wav)
+                final = merged
+            else:
+                print("ffmpeg failed - video and audio kept as separate files.")
+        else:
+            print("ffmpeg not found - video and audio kept as separate files (install ffmpeg to merge).")
+
+    # 3) evidence snapshot + log line
+    cv2.imwrite(base + ".jpg", snapshot)
+    log = os.path.join(OUT_DIR, "events.csv")
+    is_new = not os.path.exists(log)
+    with open(log, "a", newline="") as f:
+        wr = csv.writer(f)
+        if is_new:
+            wr.writerow(["time", "object", "confidence", "clip"])
+        wr.writerow([dt.datetime.fromtimestamp(t_event).isoformat(timespec="seconds"),
+                     label, f"{conf:.2f}", os.path.basename(final)])
+    print(f"SAVED: {final}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="School sharp-object detector")
+    ap.add_argument("--source", default="0", help="0 = first webcam, or an rtsp:// / http:// camera URL")
+    ap.add_argument("--model", default="yolo11s.pt", help="YOLO weights (use your custom-trained file for best accuracy)")
+    ap.add_argument("--targets", default="knife", help="class names to alert on, comma-separated (e.g. knife,scissors)")
+    ap.add_argument("--conf", type=float, default=CONF, help="minimum confidence, 0-1")
+    ap.add_argument("--audio-device", default=None, help="microphone number or name (see --list-audio)")
+    ap.add_argument("--list-audio", action="store_true", help="show available microphones and exit")
+    ap.add_argument("--show", action="store_true", help="live preview window (press q to quit)")
+    a = ap.parse_args()
+    if a.list_audio:
+        print(sd.query_devices() if sd else "sounddevice is not installed")
+        return
+
+    from ultralytics import YOLO  # imported here so --list-audio is instant
+    model = YOLO(a.model)
+    wanted = {t.strip().lower() for t in a.targets.split(",")}
+    ids = [i for i, n in model.names.items() if n.lower() in wanted]
+    if not ids:
+        raise SystemExit(f"No class named {sorted(wanted)} in this model. It knows: {list(model.names.values())}")
+
+    os.makedirs(OUT_DIR, exist_ok=True)
+    keep = PRE_SECONDS + POST_SECONDS + 10
+    cam = Camera(int(a.source) if a.source.isdigit() else a.source, keep)
+    cam.start()
+    dev = int(a.audio_device) if a.audio_device and a.audio_device.isdigit() else a.audio_device
+    mic = Mic(keep, dev)
+    mic = mic if mic.stream else None
+
+    hits = collections.deque(maxlen=CONFIRM_WINDOW)
+    pending = best = None            # pending = (event time, label, confidence, snapshot)
+    last_clip = last_ts = 0
+    print(f"Watching for: {', '.join(sorted(wanted))}. Press Ctrl+C to stop.")
+    try:
+        while True:
+            snap = cam.latest
+            if snap is None or snap[0] == last_ts:
+                time.sleep(0.01)
+                continue
+            last_ts, frame = snap
+            res = model.predict(frame, conf=a.conf, imgsz=IMGSZ, classes=ids, verbose=False)[0]
+            confs, clss = res.boxes.conf.tolist(), res.boxes.cls.tolist()
+            hits.append(bool(confs))
+            vis = res.plot() if (confs or a.show) else None
+            if confs:
+                k = confs.index(max(confs))
+                best = (model.names[int(clss[k])], confs[k], vis)
+            if a.show:
+                cv2.imshow("Sharp-object detector (press q to quit)", vis)
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    break
+
+            now = time.time()
+            if sum(hits) >= CONFIRM_HITS and best and pending is None and now - last_clip > COOLDOWN:
+                pending = (last_ts, *best)
+                print(f"ALERT: {best[0]} detected ({best[1]:.0%}) - recording clip...")
+            if pending and now >= pending[0] + POST_SECONDS + 1:
+                threading.Thread(target=save_clip, args=(cam, mic, *pending)).start()
+                pending, last_clip = None, now
+                hits.clear()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if pending:  # stopped mid-event: still save what we have
+            save_clip(cam, mic, *pending)
+        cam.running = False
+        cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()
